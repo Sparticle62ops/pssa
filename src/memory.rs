@@ -663,6 +663,105 @@ impl HyperbolicEpisodicBankV2 {
         }
         min_dist
     }
+    /// Keep only the live entries whose `keep` flag is true, compacting them
+    /// toward the front of the ring while preserving their relative order.
+    /// The read output for any retained query is unchanged (keys, values,
+    /// gates and ages move together), so compaction is bit-safe for the
+    /// retrieval path. `keep` must have length `capacity`.
+    pub fn compact_retain(&mut self, keep: &[bool]) {
+        assert!(keep.len() == self.capacity, "keep mask must cover capacity");
+        let mut out = 0usize;
+        for idx in 0..self.count {
+            if keep[idx] {
+                if out != idx {
+                    self.keys.copy_within(idx * self.dim_key..idx * self.dim_key + self.dim_key, out * self.dim_key);
+                    self.values.copy_within(idx * self.dim_val..idx * self.dim_val + self.dim_val, out * self.dim_val);
+                    self.norm_sq[out] = self.norm_sq[idx];
+                    self.confidence[out] = self.confidence[idx];
+                    self.last_seen_step[out] = self.last_seen_step[idx];
+                    self.hybrid_gate[out] = self.hybrid_gate[idx];
+                    self.hybrid_age[out] = self.hybrid_age[idx];
+                }
+                out += 1;
+            }
+        }
+        self.count = out;
+        self.write_head = out % self.capacity.max(1);
+    }
+
+    /// Fold the aged entries of this (small/fast) bank into a (big/slow) bank
+    /// as compressed summaries: each consecutive group of `group` entries with
+    /// `hybrid_age >= age_threshold` becomes one slow-bank entry holding the
+    /// Euclidean mean of the group's keys and values (a convex mean of
+    /// interior ball points stays interior, so no re-projection is needed),
+    /// with the max group gate.
+    /// Folded entries are then dropped from this bank. Returns how many
+    /// summaries were written. CPU-only: mirrors the hybrid read's CPU scope.
+    pub fn fold_to_slow(&mut self, slow: &mut Self, age_threshold: u64, group: usize) -> usize {
+        assert!(group > 0, "fold group size must be positive");
+        assert_eq!(self.dim_key, slow.dim_key, "fold requires matching key dims");
+        assert_eq!(self.dim_val, slow.dim_val, "fold requires matching value dims");
+        let d_k = self.dim_key;
+        let d_v = self.dim_val;
+        let mut folded = 0usize;
+        let mut summaries: Vec<(Vec<f32>, Vec<f32>, f32)> = Vec::new();
+        let mut i = 0usize;
+        while i < self.count {
+            if self.hybrid_age[i] < age_threshold {
+                i += 1;
+                continue;
+            }
+            // Groups cover consecutive aged entries only; the first fresh
+            // entry ends the group so nothing unaged is ever folded.
+            let mut end = i + 1;
+            while end < self.count && end - i < group && self.hybrid_age[end] >= age_threshold {
+                end += 1;
+            }
+            let n = (end - i) as f32;
+            let mut mean_key = vec![0.0f32; d_k];
+            let mut mean_val = vec![0.0f32; d_v];
+            let mut gate = 0.0f32;
+            for idx in i..end {
+                for k in 0..d_k {
+                    mean_key[k] += self.keys[idx * d_k + k];
+                }
+                for v in 0..d_v {
+                    mean_val[v] += self.values[idx * d_v + v];
+                }
+                gate = gate.max(self.hybrid_gate[idx]);
+            }
+            for k in mean_key.iter_mut() {
+                *k /= n;
+            }
+            for v in mean_val.iter_mut() {
+                *v /= n;
+            }
+            // Stored keys are already Poincare points (norm < 1), and a convex
+            // mean of interior points stays interior, so the summary key is a
+            // valid ball point without another projection. Guard-project only
+            // if rounding ever pushes the mean to the boundary.
+            let mut projected = vec![0.0f32; d_k];
+            let mean_sq: f32 = mean_key.iter().map(|x| x * x).sum();
+            if mean_sq >= 0.9999 {
+                Self::diffeomorphic_project(&mean_key, &mut projected);
+                summaries.push((projected, mean_val, gate));
+            } else {
+                summaries.push((mean_key, mean_val, gate));
+            }
+            folded += 1;
+            i = end;
+        }
+        if folded > 0 {
+            let keep: Vec<bool> = (0..self.capacity)
+                .map(|idx| idx >= self.count || self.hybrid_age[idx] < age_threshold)
+                .collect();
+            self.compact_retain(&keep);
+            for (key, val, gate) in summaries {
+                slow.insert_gated(&key, &val, gate);
+            }
+        }
+        folded
+    }
 }
 
 #[cfg(test)]
@@ -1077,5 +1176,108 @@ mod tests {
         assert!(bank.hybrid_enabled);
         assert_eq!(bank.hybrid_lam, 0.99);
         assert_eq!(bank.hybrid_gate[0], 0.3);
+    }
+
+    #[test]
+    fn compact_retain_preserves_entry_bits_and_read_output() {
+        let mut bank = Bank::new(4, 2, 2);
+        bank.insert(&[0.5, 0.0], &[1.0, 0.0]);
+        bank.insert(&[0.0, 0.5], &[0.0, 2.0]);
+        bank.insert(&[0.25, 0.25], &[3.0, 0.0]);
+        bank.hybrid_gate[2] = 0.5;
+        bank.hybrid_age[2] = 7;
+        let mut before = vec![0.0f32; 2];
+        let mut weights = vec![0.0f32; bank.capacity];
+        bank.retrieve_soft_into(&[0.4, 0.1], 1.0, &mut before, &mut weights);
+
+        let keep: Vec<bool> = vec![true, false, true, false];
+        bank.compact_retain(&keep);
+        assert_eq!(bank.count, 2);
+        assert_eq!(bank.write_head, 2);
+        assert_eq!(bank.hybrid_gate[1], 0.5);
+        assert_eq!(bank.hybrid_age[1], 7);
+        // Slot 2 keeps its pre-compaction contents (dead slots are not cleared).
+        assert_eq!(bits(&bank.values), bits(&[1.0, 0.0, 3.0, 0.0, 3.0, 0.0, 0.0, 0.0]));
+
+        // The compacted bank reads exactly like a fresh bank holding only the
+        // retained entries: dropped entries leave the read entirely.
+        let mut fresh = Bank::new(4, 2, 2);
+        fresh.insert(&[0.5, 0.0], &[1.0, 0.0]);
+        fresh.insert(&[0.25, 0.25], &[3.0, 0.0]);
+        let mut after = vec![0.0f32; 2];
+        let mut weights2 = vec![0.0f32; bank.capacity];
+        bank.retrieve_soft_into(&[0.4, 0.1], 1.0, &mut after, &mut weights2);
+        let mut reference = vec![0.0f32; 2];
+        let mut weights3 = vec![0.0f32; fresh.capacity];
+        fresh.retrieve_soft_into(&[0.4, 0.1], 1.0, &mut reference, &mut weights3);
+        assert_eq!(bits(&after), bits(&reference));
+    }
+
+    #[test]
+    fn compact_retain_ignores_dead_slots_and_handles_full_compaction() {
+        let mut bank = Bank::new(3, 2, 2);
+        bank.insert(&[0.5, 0.0], &[1.0, 0.0]);
+        let keep = vec![false, false, false];
+        bank.compact_retain(&keep);
+        assert_eq!(bank.count, 0);
+        assert_eq!(bank.write_head, 0);
+        let idx = bank.insert(&[0.5, 0.0], &[1.0, 0.0]);
+        assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn fold_to_slow_writes_group_means_and_drops_folded_entries() {
+        let mut small = Bank::new(6, 2, 2);
+        // Three aged entries, three fresh ones.
+        small.insert_gated(&[0.5, 0.0], &[2.0, 0.0], 0.5);
+        small.insert_gated(&[0.0, 0.5], &[0.0, 4.0], 0.25);
+        small.insert_gated(&[0.25, 0.25], &[1.0, 1.0], 1.0);
+        small.insert_gated(&[0.9, 0.0], &[8.0, 0.0], 1.0);
+        small.insert_gated(&[0.0, 0.9], &[0.0, 8.0], 0.0);
+        small.hybrid_age[0] = 10;
+        small.hybrid_age[1] = 12;
+        small.hybrid_age[2] = 11;
+        let mut slow = Bank::new(8, 2, 2);
+        let wrote = small.fold_to_slow(&mut slow, 10, 2);
+        assert_eq!(wrote, 2);
+        assert_eq!(slow.count, 2);
+        assert_eq!(small.count, 2);
+        // Summary 0: mean of the first two aged entries. The mean of two
+        // interior ball points is interior, so the plain mean is stored.
+        assert_eq!(bits(&slow.keys[..2]), bits(&[0.25, 0.25]));
+        assert_eq!(bits(&slow.values[..2]), bits(&[1.0, 2.0]));
+        assert_eq!(slow.hybrid_gate[0], 0.5);
+        // Summary 1: the third aged entry alone (fresh entries never fold).
+        assert_eq!(bits(&slow.values[2..4]), bits(&[1.0, 1.0]));
+        assert_eq!(slow.hybrid_gate[1], 1.0);
+        // Fresh entries survive in front order.
+        assert_eq!(bits(&small.values[..4]), bits(&[8.0, 0.0, 0.0, 8.0]));
+    }
+
+    #[test]
+    fn fold_to_slow_without_aged_entries_is_a_no_op() {
+        let mut small = Bank::new(2, 2, 2);
+        small.insert(&[0.5, 0.0], &[1.0, 0.0]);
+        let mut slow = Bank::new(2, 2, 2);
+        assert_eq!(small.fold_to_slow(&mut slow, 5, 2), 0);
+        assert_eq!(slow.count, 0);
+        assert_eq!(small.count, 1);
+    }
+
+    #[test]
+    fn fold_to_slow_respects_slow_capacity_ring_overwrite() {
+        let mut small = Bank::new(4, 2, 2);
+        small.insert(&[0.5, 0.0], &[1.0, 0.0]);
+        small.insert(&[0.0, 0.5], &[0.0, 1.0]);
+        small.insert(&[0.25, 0.25], &[1.0, 1.0]);
+        for age in small.hybrid_age.iter_mut() {
+            *age = 9;
+        }
+        let mut slow = Bank::new(1, 2, 2);
+        assert_eq!(small.fold_to_slow(&mut slow, 5, 2), 2);
+        assert_eq!(slow.count, 1);
+        assert_eq!(small.count, 0);
+        // The ring overwrote slot 0 with the last summary (entry 2 alone).
+        assert_eq!(bits(&slow.values[..2]), bits(&[1.0, 1.0]));
     }
 }
