@@ -15,11 +15,13 @@ pub mod feature_benchmark;
 pub mod gpu_batch;
 pub mod inference;
 pub mod linalg;
+
 #[cfg(test)]
 mod local_mixing_tests;
 pub mod loss_csv;
 pub mod loss_guard;
 pub mod memory;
+pub mod nested_neurons;
 pub mod pssa;
 pub mod scan_executor;
 pub mod sequence_batch;

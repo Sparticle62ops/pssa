@@ -1915,6 +1915,7 @@ impl CLIHandler {
                 "stream-clean raw WikiText into a new file",
             ),
             ("benchmark", "end-to-end smoke test on the built-in corpus"),
+("nested-bench", "neuron-as-a-network research bench (opt-in, exp/nested-neurons)"),
             ("throughput", "measure frozen-model tokens/sec on a corpus"),
             (
                 "tui",
@@ -2129,6 +2130,7 @@ impl CLIHandler {
                 "stream-clean raw WikiText into a new file",
             ),
             ("benchmark", "end-to-end smoke test on the built-in corpus"),
+("nested-bench", "neuron-as-a-network research bench (opt-in, exp/nested-neurons)"),
             ("throughput", "measure frozen-model tokens/sec on a corpus"),
             (
                 "tui",
@@ -2612,6 +2614,13 @@ impl CLIHandler {
                 println!(
                     "Example: {bin} benchmark --feature geometry --out __agent__/feature_results"
                 );
+            }
+            "nested-bench" => {
+                println!("Usage: {bin} nested-bench [-b|--bench a|b] [-o|--out PATH] [-c|--corpus PATH]");
+                println!("  [-s|--steps N] [-k|--batch N] [--lr F] [-v|--val-every N] [--depth2 0|1] [--lateral 0|1]");
+                println!("Bench A: multi-variable interference / delayed selective copy (no corpus needed).");
+                println!("Bench B: bounded next-token run; requires --corpus with a plain-text file.");
+                println!("Runs nested-neuron, parameter-matched GRU and parameter-matched PSSA arms.");
             }
             "status" => {
                 println!("Usage: {bin} status");
@@ -3137,6 +3146,45 @@ impl CLIHandler {
                         .ok_or("benchmark requires --feature when options are supplied")?;
                     crate::feature_benchmark::run(feature, p.string("--out", "-o"))
                 }
+            }
+            "nested-bench" => {
+                let p = Parsed::parse(
+                    &args[2..],
+                    &[
+                        "--bench", "-b", "--out", "-o", "--corpus", "-c", "--steps", "-s",
+                        "--batch", "-k", "--lr", "--val-every", "-v", "--depth2", "--lateral",
+                    ],
+                )?;
+                p.reject_duplicate_aliases(&["--bench", "-b"], "--bench")?;
+                p.reject_duplicate_aliases(&["--out", "-o"], "--out")?;
+                p.reject_duplicate_aliases(&["--corpus", "-c"], "--corpus")?;
+                p.reject_duplicate_aliases(&["--steps", "-s"], "--steps")?;
+                p.reject_duplicate_aliases(&["--batch", "-k"], "--batch")?;
+                p.reject_duplicate_aliases(&["--lr"], "--lr")?;
+                p.reject_duplicate_aliases(&["--val-every", "-v"], "--val-every")?;
+                p.reject_duplicate_aliases(&["--depth2"], "--depth2")?;
+                p.reject_duplicate_aliases(&["--lateral"], "--lateral")?;
+                if !p.positional.is_empty() {
+                    return Err("nested-bench accepts only its options".into());
+                }
+                let bench = p.string("--bench", "-b").unwrap_or("a").to_string();
+                let out = p.string("--out", "-o").map(str::to_string);
+                let corpus = p.string("--corpus", "-c").map(str::to_string);
+                let steps = p.usize_nonzero("--steps", "-s", 900)?;
+                let batch = p.usize_nonzero("--batch", "-k", 4)?;
+                let lr = p
+                    .string("--lr", "")
+                    .map_or(Ok(3.0e-3), |v| {
+                        v.parse::<f32>()
+                            .map_err(|_| "--lr must be a float".to_string())
+                    })?;
+                let val_every = p.usize_nonzero("--val-every", "-v", 100)?;
+                let flag = |v: Option<&str>| v.map_or(false, |s| s == "1" || s == "true");
+                let depth2 = flag(p.string("--depth2", ""));
+                let lateral = flag(p.string("--lateral", ""));
+                crate::nested_neurons::run_cli(
+                    &bench, out.as_deref(), corpus.as_deref(), steps, batch, lr, val_every, depth2, lateral,
+                )
             }
             "throughput" => {
                 let p = Parsed::parse(
